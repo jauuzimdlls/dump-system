@@ -53,6 +53,22 @@ local function safeCall(f, ...)
 	return nil, b
 end
 
+-- Teto de profundidade da árvore JSON: conteúdo de engine (CorePackages/CoreGui)
+-- pode ser fundo demais e estourar a pilha (era isso que fechava o jogo no meio
+-- do dump quando a engine entrava).
+local MAX_DEPTH = 96
+
+-- Batimento: cede o thread de tempos em tempos pra engine respirar durante
+-- laços longos (dump grande congelava o jogo até terminar — ou crashesse).
+local lastBeat = os.clock()
+local function heartbeat(force)
+	local nowC = os.clock()
+	if force or nowC - lastBeat > 0.2 then
+		lastBeat = nowC
+		if task and task.wait then pcall(task.wait) end
+	end
+end
+
 -- Props de engine que aparecem em todo lugar e só sujam o dump/JSON
 local ENGINE_JUNK = {
 	DataCost = true,
@@ -219,6 +235,18 @@ local function getProto(class)
 	return if p == false then nil else p
 end
 
+-- Dicionário de props do protótipo, em cache por classe: chamar
+-- getproperties(proto) a cada instância era metade do travamento do dump.
+local protoDictCache = {}
+local function getProtoDict(class)
+	if protoDictCache[class] == nil then
+		local p = getProto(class)
+		protoDictCache[class] = if p then (safeCall(getproperties, p) or false) else false
+	end
+	local d = protoDictCache[class]
+	return if d == false then nil else d
+end
+
 local stats = { total = 0, scripts = 0, props = 0, noSource = 0, pruned = 0, nils = 0, exported = 0 }
 local inv = { remotes = {}, anims = {}, sounds = {}, screens = {}, classes = {} }
 
@@ -250,7 +278,10 @@ local function encodeAttrs(inst)
 	return out
 end
 
-local function encodeNode(inst, relPath)
+local function encodeNode(inst, relPath, depth)
+	depth = depth or 0
+	if depth > MAX_DEPTH then return nil end -- árvore profunda demais (engine): corta em vez de estourar a pilha
+	heartbeat()
 	stats.total += 1
 	inv.classes[inst.ClassName] = (inv.classes[inst.ClassName] or 0) + 1
 
@@ -316,8 +347,7 @@ local function encodeNode(inst, relPath)
 	end
 
 	-- propriedades: só as que diferem do default da classe
-	local proto = getProto(inst.ClassName)
-	local protoDict = proto and safeCall(getproperties, proto)
+	local protoDict = getProtoDict(inst.ClassName)
 	local propList = safeCall(getproperties, inst)
 	if type(propList) ~= "table" then
 		propList = safeCall(function() return (inst :: any).GetProperties and inst:GetProperties() end)
@@ -371,7 +401,7 @@ local function encodeNode(inst, relPath)
 		if not skip then
 			kids = kids or {}
 			local childRel = relPath == "" and cname or (relPath .. "/" .. cname)
-			local okK, kid = pcall(encodeNode, ch, childRel)
+			local okK, kid = pcall(encodeNode, ch, childRel, depth + 1)
 			if okK and kid then
 				tinsert(kids, kid)
 			end
@@ -425,6 +455,7 @@ local function collectRoots()
 					local okP = pcall(function() ni.Parent = holder end)
 					if okP then
 						n += 1
+						if n % 250 == 0 then heartbeat(true) end
 					else
 						skipped += 1
 					end
@@ -490,6 +521,7 @@ for i, r in ipairs(roots) do
 		for _, _x in ipairs(r.inst:GetDescendants()) do n += 1 end
 		manifest.roots[r.name] = { instances = n, dumped = false }
 	else
+		heartbeat(true) -- respira entre raízes: é aqui que a engine pesada travava o jogo
 		if job then job.progress(math.floor((i - 1) / #roots * 75)) end
 
 		local entry = { instances = 0, dumped = false }
@@ -536,6 +568,7 @@ end
 
 if CONFIG.SAVE_FULL_MODEL then
 	if job then job.log("FULL_GAME salvando (pode demorar)...") end
+	heartbeat(true)
 	local path = safeCall(saveinstance, game, {
 		FilePath = outDir .. "/FULL_GAME",
 		Decompile = true,
@@ -610,6 +643,8 @@ if job then
 end
 
 return {
+	game = placeName,
+	date = dateStr,
 	outDir = outDir,
 	instances = stats.total,
 	scripts = stats.scripts,

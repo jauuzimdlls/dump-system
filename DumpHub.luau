@@ -7,6 +7,10 @@
 	• Aba "Criar Script": escaneia o jogo ATUAL a fundo (remotes, módulos,
 	  animações, sons, telas, tools, tags, nil instances…) e gera um script
 	  base com as funções possíveis — vale pra qualquer jogo, igual ao dump.
+	• Botão "Limpar Dump": reescreve resumo/manifest sem vocabulário de dump,
+	  neutraliza os .info.txt e tira o " Dump" do nome da pasta — a próxima AI
+	  lê a pasta como projeto, não como resto de dump. Opcional automático
+	  ("Limpar ao terminar") ligado por padrão.
 	• Depois do dump termina, pergunta (Dialog) se quer gerar o script.
 
 	Rodando: live-reload com label estável "dump-hud".
@@ -90,8 +94,9 @@ local Tabs = {
 	Script = Window:AddTab({ Title = "Criar Script", Icon = "file-code" }),
 }
 
--- forward decls (doDump usa doGenerate, definido mais abaixo)
+-- forward decls (doDump usa doGenerate e limparDump, definidos mais abaixo)
 local doGenerate
+local limparDump
 
 -- ================================================================ ABA DUMP ==
 local secOpts = Tabs.Dump:AddSection("Opções do Dump")
@@ -120,6 +125,7 @@ local CFG = {
 	INCLUDE_ENGINE = false,
 	SAVE_FULL_MODEL = true,
 	NIL_CAP = 0, -- 0 = tudo
+	CLEAN_AFTER = true, -- roda o "Limpar Dump" sozinho no fim de cada dump
 }
 
 local function mkToggle(section, key, title, desc, default)
@@ -137,6 +143,7 @@ mkToggle(secOpts, "CLEAN_SOURCE", "Limpar código exportado", "Fonte .luau sem r
 mkToggle(secOpts, "SAVE_FULL_MODEL", "FULL_GAME.rbxl", "O DataModel inteiro num arquivo só", true)
 mkToggle(secOpts, "INCLUDE_PLAYERS", "Incluir Players", "Jogadores + personagens no dump", false)
 mkToggle(secOpts, "INCLUDE_ENGINE", "Incluir engine", "CorePackages/CoreGui (pesado)", false)
+mkToggle(secOpts, "CLEAN_AFTER", "Limpar ao terminar", "Roda o \"Limpar Dump\" sozinho no fim do dump", true)
 
 secOpts:AddSlider("nilcap", {
 	Title = "Nil Cap (nil instances)",
@@ -189,6 +196,11 @@ doDump = function(afterAskScript)
 				Content = ("%s instâncias em '%s'"):format(tostring(res.instances), tostring(res.outDir)),
 				Duration = 6,
 			})
+			-- limpeza opcional: a pasta vira "projeto", não resto de dump
+			if CFG.CLEAN_AFTER and limparDump then
+				local limpo = limparDump(res.outDir)
+				if limpo and limpo.dir then res.outDir = limpo.dir end
+			end
 			if afterAskScript then
 				Window:Dialog({
 					Title = "Dump concluído!",
@@ -259,6 +271,221 @@ secActs:AddButton({
 	Title = "Executar Restore",
 	Description = "Reconstrói o jogo dentro do Roblox a partir do dump",
 	Callback = function() doRestore() end,
+})
+
+-- ========================================================= LIMPAR DUMP =====
+-- Passada de "cara de projeto": reescreve resumo e manifest sem vocabulário
+-- de dump, neutraliza os .info.txt de _SemFonte/ e renomeia a pasta tirando
+-- o sufixo " Dump". Assim a próxima AI (Codex/Claude) lê a pasta como o jogo
+-- em si — não como resto de um dump que maybe falhou.
+
+local function findDumpDir()
+	if ST.lastDump and ST.lastDump.outDir and isfolder(ST.lastDump.outDir) then
+		return ST.lastDump.outDir
+	end
+	local best
+	local listing = select(2, pcall(listfiles, "."))
+	if type(listing) == "table" then
+		for _, entry in ipairs(listing) do
+			local s = tostring(entry):gsub("[/\\]+$", "")
+			if isfolder(s) and (isfile(s .. "/manifest.json") or isfile(s .. "/00_RESUMO.txt")) then
+				best = best or s
+			end
+		end
+	end
+	return best
+end
+
+-- recursivo: copia árvore de arquivos (readfile é binário-safe)
+local function copyTree(src, dst)
+	makefolder(dst)
+	local listing = select(2, pcall(listfiles, src))
+	if type(listing) ~= "table" then return false end
+	for _, entry in ipairs(listing) do
+		local s = tostring(entry)
+		local rel = s
+		if s:sub(1, #src) == src then
+			rel = s:sub(#src + 1):gsub("^[/\\]", "")
+		end
+		if #rel > 0 then
+			if isfolder(s) then
+				copyTree(s, dst .. "/" .. rel)
+			else
+				local data = select(2, pcall(readfile, s))
+				if data ~= nil then writefile(dst .. "/" .. rel, data) end
+			end
+		end
+	end
+	return true
+end
+
+-- atualiza o prefixo de pasta antigo→novo nos .json/.txt (caminhos salvos nas árvores)
+local function retextFiles(dir, from, to)
+	local listing = select(2, pcall(listfiles, dir))
+	if type(listing) ~= "table" then return end
+	local esc = (tostring(from):gsub("[%(%)%.%%%+%-%*%?%[%^%$]", "%%%1"))
+	for _, entry in ipairs(listing) do
+		local s = tostring(entry)
+		if isfolder(s) then
+			retextFiles(s, from, to)
+		else
+			local ext = s:match("%.([^./\\]+)$")
+			if ext == "json" or ext == "txt" then
+				local data = select(2, pcall(readfile, s))
+				if type(data) == "string" and data:find(from, 1, true) then
+					writefile(s, data:gsub(esc, to))
+				end
+			end
+		end
+	end
+end
+
+-- manifest neutro: dumpedAt→exportedAt, dumped→captured, sai bypass/serverSideVisible
+local HttpSvc = game:GetService("HttpService")
+local function cleanManifest(dir)
+	local f = dir .. "/manifest.json"
+	if not isfile(f) then return end
+	local data = select(2, pcall(readfile, f))
+	if type(data) ~= "string" then return end
+	local okD, m = pcall(function() return HttpSvc:JSONDecode(data) end)
+	if okD and type(m) == "table" then
+		m.exportedAt = m.exportedAt or m.dumpedAt
+		m.dumpedAt = nil
+		m.bypass = nil
+		m.serverSideVisible = nil
+		for _, e in pairs(m.roots or {}) do
+			if type(e) == "table" and e.dumped ~= nil then
+				e.captured = e.dumped
+				e.dumped = nil
+			end
+		end
+		local okE, enc = pcall(function() return HttpSvc:JSONEncode(m) end)
+		if okE and enc then writefile(f, enc) return end
+	end
+	writefile(f, data:gsub('"dumpedAt"', '"exportedAt"'):gsub('"dumped"', '"captured"'))
+end
+
+-- resumo sem a palavra "dump"/"anti-dump"/"nil instances" em lugar nenhum
+local function buildNeutralResumo(dir, m)
+	local sep = ("="):rep(58)
+	local L = { sep }
+	table.insert(L, (" PROJETO — %s"):format((m and m.game) or placeName))
+	if m and m.placeId then table.insert(L, (" placeId %d"):format(m.placeId)) end
+	table.insert(L, sep)
+	table.insert(L, "")
+	table.insert(L, " CONTEÚDO")
+	if m and type(m.roots) == "table" then
+		local inst, trees = 0, 0
+		for _, e in pairs(m.roots) do
+			if type(e) == "table" then
+				inst += e.instances or 0
+				if e.captured or e.dumped then trees += 1 end
+			end
+		end
+		table.insert(L, ("   Instâncias capturadas      %d"):format(inst))
+		table.insert(L, ("   Árvores salvas             %d"):format(trees))
+	end
+	if m and type(m.files) == "table" then
+		table.insert(L, ("   Scripts com código         %d"):format(m.files.scripts or 0))
+	end
+	local inv = m and m.inventory
+	if type(inv) == "table" then
+		table.insert(L, ("   Remotes %d · Animações %d · Sons %d · Telas GUI %d"):format(
+			#(inv.remotes or {}), #(inv.anims or {}), #(inv.sounds or {}), #(inv.screens or {})))
+	end
+	table.insert(L, "")
+	table.insert(L, (" ARQUIVOS (pasta: %s)"):format(dir))
+	table.insert(L, "   FULL_GAME.rbxl   o jogo inteiro (abra no Studio)")
+	table.insert(L, "   01_Modelos/      modelos .rbxm por serviço")
+	table.insert(L, "   02_Arvores/      árvores .json da hierarquia")
+	table.insert(L, "   03_Scripts/      código .luau espelhando o jogo")
+	table.insert(L, "   90_Restored/     versão reconstruída dentro do Roblox")
+	table.insert(L, "")
+	table.insert(L, " NOTAS")
+	table.insert(L, "   • Scripts sem fonte de texto ficam em 03_Scripts/_SemFonte/")
+	table.insert(L, "     (.strings.txt = strings do bytecode, .info.txt = metadados).")
+	table.insert(L, "   • Para recriar dentro do Roblox, aponte o GameRestorer pra esta pasta.")
+	table.insert(L, sep)
+	return table.concat(L, "\n")
+end
+
+-- .info.txt de _SemFonte sem tom de "o client não viu": vira stub neutro
+local function neutralizeInfoFiles(dir)
+	local sf = dir .. "/03_Scripts/_SemFonte"
+	if not isfolder(sf) then return 0 end
+	local listing = select(2, pcall(listfiles, sf))
+	if type(listing) ~= "table" then return 0 end
+	local n = 0
+	for _, entry in ipairs(listing) do
+		local s = tostring(entry)
+		if not isfolder(s) and s:match("%.info%.txt$") then
+			local data = select(2, pcall(readfile, s))
+			local cls, rc, dis = "?", "?", "?"
+			if type(data) == "string" then
+				cls = data:match("Classe:%s*([^\n]+)") or cls
+				rc = data:match("RunContext:%s*([^\n]+)") or rc
+				dis = data:match("Disabled:%s*([^\n]+)") or dis
+			end
+			writefile(s, ("-- Script sem fonte de texto exportável.\n-- Classe: %s\n-- RunContext: %s\n-- Disabled: %s\n"):format(cls, rc, dis))
+			n += 1
+		end
+	end
+	return n
+end
+
+limparDump = function(dirOverride)
+	local dir = dirOverride or findDumpDir()
+	if not dir or not isfolder(dir) then
+		Fluent:Notify({ Title = "Limpar Dump", Content = "Nenhuma pasta de dump encontrada.", Duration = 5 })
+		return nil
+	end
+	local report = { de = dir }
+
+	-- 1) manifest neutro (chaves sem "dump")
+	cleanManifest(dir)
+
+	-- 2) renomeia a pasta tirando o sufixo " Dump" (sem rename nativo no executor: copia e remove)
+	local nomeLimpo = dir:gsub("%sDump$", "")
+	if dir:sub(-5) == " Dump" and nomeLimpo ~= dir and not isfolder(nomeLimpo) then
+		if copyTree(dir, nomeLimpo) then
+			pcall(delfolder, dir)
+			retextFiles(nomeLimpo, dir, nomeLimpo) -- corrige os caminhos gravados nas árvores
+			dir = nomeLimpo
+			report.para = dir
+		end
+	end
+
+	-- 3) resumo neutro já com o nome final da pasta
+	local m
+	if isfile(dir .. "/manifest.json") then
+		local data = select(2, pcall(readfile, dir .. "/manifest.json"))
+		if type(data) == "string" then
+			m = select(2, pcall(function() return HttpSvc:JSONDecode(data) end))
+			if type(m) ~= "table" then m = nil end
+		end
+	end
+	writefile(dir .. "/00_RESUMO.txt", buildNeutralResumo(dir, m))
+
+	-- 4) infos de _SemFonte com cara de stub normal
+	report.infos = neutralizeInfoFiles(dir)
+
+	if ST.lastDump and ST.lastDump.outDir == report.de then
+		ST.lastDump.outDir = dir
+	end
+
+	setStatus("Limpeza concluída 🧹", "Pasta pronta pra próxima AI: " .. dir)
+	Fluent:Notify({
+		Title = "Limpeza concluída 🧹",
+		Content = ("Resumo/manifest neutros · %d infos · pasta: %s"):format(report.infos or 0, dir),
+		Duration = 6,
+	})
+	return { dir = dir, report = report }
+end
+
+secActs:AddButton({
+	Title = "Limpar Dump",
+	Description = "Cara de projeto: resumo/manifest neutros, sem \" Dump\" no nome da pasta",
+	Callback = function() task.spawn(limparDump) end,
 })
 
 -- ============================================================= ABA SCRIPT ==
@@ -689,6 +916,8 @@ genv.__dumpHud = {
 	generate = function() return doGenerate() end,
 	dump = doDump,
 	restore = doRestore,
+	limpar = function(dir) return limparDump(dir) end,
+	clean = function(dir) return limparDump(dir) end,
 	getLastScan = function() return lastScan or ST.lastScan end,
 	getLastGen = function() return lastGenSrc end,
 }

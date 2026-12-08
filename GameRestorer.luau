@@ -264,8 +264,9 @@ if not dumpDir or not isfolder(dumpDir) then
 	if type(listing) == "table" then
 		for _, entry in ipairs(listing) do
 			local s = tostring(entry)
-			if s:find("Dump") then
-				s = s:gsub("[/\\]+$", "")
+			s = s:gsub("[/\\]+$", "")
+			-- pasta com "Dump" no nome OU qualquer pasta que tenha manifest/resumo
+			if s:find("Dump") or isfile(s .. "/manifest.json") or isfile(s .. "/00_RESUMO.txt") then
 				tinsert(candidates, s)
 			end
 		end
@@ -275,7 +276,7 @@ if not dumpDir or not isfolder(dumpDir) then
 	for _, c in ipairs(candidates) do
 		if not seen[c] then
 			seen[c] = true
-			if isfolder(c) and (isfile(c .. "/00_RESUMO.txt") or isfile(c .. "/RESUMO.txt")) then
+			if isfolder(c) and (isfile(c .. "/00_RESUMO.txt") or isfile(c .. "/RESUMO.txt") or isfile(c .. "/manifest.json")) then
 				dumpDir = c
 				break
 			end

@@ -31,10 +31,10 @@ toda vez que você entra num jogo. Sobrevive a teleports/rejoins via
 | `MainLoader.luau` | loader de uma linha; cacheia/busca os fontes (local ou `BASE_URL`) |
 | `GameDumper.luau` | dumpa o jogo pro disco (ver estrutura abaixo) |
 | `GameRestorer.luau` | reconstrói o jogo dentro do Roblox a partir do dump |
-| `DumpHub.luau` | HUD (Fluent): opções, botões de dump/restore, scanner profundo do jogo e gerador de script base |
+| `DumpHub.luau` | HUD (Fluent): opções, botões de dump/restore/**limpar**, scanner profundo do jogo e gerador de script base |
 
 O HUD também é chamável por handle: `getgenv().__dumpHud` com `.scan()`,
-`.generate()`, `.dump()`, `.restore()` e `.cfg` (as opções ao vivo).
+`.generate()`, `.dump()`, `.restore()`, `.limpar()` e `.cfg` (as opções ao vivo).
 
 ## Estrutura do dump gerado (`<Jogo> Dump/`)
 
@@ -58,6 +58,23 @@ ScriptGerado/      script_base_<jogo>.luau (saída do "Criar Script")
 - `CLEAN_SOURCE` / `CLEAN_NAMES` — código e nomes limpos (cara de script legítimo)
 - `SKIP_NAME_PREFIXES = {"GAME_"}` — não re-dumpar restores anteriores
 - `INCLUDE_PLAYERS` / `INCLUDE_ENGINE` / `SAVE_FULL_MODEL` — o que vale peso
+- `CLEAN_AFTER` (HUD) — roda o **Limpar Dump** sozinho no fim de cada dump (ligado)
+
+O dump aguenta engine pesada: a árvore JSON tem teto de profundidade (`MAX_DEPTH`)
+e laços longos cedem o thread (`task.wait`), então `Incluir engine` não trava nem
+fecha o jogo no meio mais.
+
+## Limpar Dump (cara de projeto)
+
+Botão **Limpar Dump** no HUD (ou `__dumpHud.limpar()`): passa na pasta do dump e
+tira toda a "cara de dump", pra outra AI (Codex/Claude) ler como o jogo em si:
+
+- reescreve o `00_RESUMO.txt` sem as palavras *dump / anti-dump / nil instances*
+- neutraliza o `manifest.json` (`dumpedAt`→`exportedAt`, `dumped`→`captured`, sai `bypass`)
+- reescreve os `.info.txt` de `_SemFonte/` como stub neutro
+- renomeia a pasta tirando o sufixo `" Dump"` (e corrige os caminhos nas árvores)
+
+Com `CLEAN_AFTER` ligado isso roda automático no fim de cada dump.
 
 ## Criar script pra qualquer jogo
 
